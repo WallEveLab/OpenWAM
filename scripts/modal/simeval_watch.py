@@ -506,7 +506,8 @@ def watcher(run: str, intermediate: str = "split=id", final: str = "split=id", w
     return _run_watch(run, intermediate, final, workers, 0, extra or [], attempt, tag, wandb_group, wandb_project)
 
 
-@app.function(cpu=4, memory=16 * 1024, volumes=VOLUMES, timeout=24 * 3600,
+# nonpreemptible: a preempted coordinator was not reliably restarted by Modal (0147 / 0148 watches died silently).
+@app.function(cpu=4, memory=16 * 1024, volumes=VOLUMES, timeout=24 * 3600, nonpreemptible=True,
               secrets=[modal.Secret.from_name("wandb-yjw")])
 def watcher_sharded(run: str, intermediate: str = "split=id", final: str = "split=id", workers: int = 4,
                     shards: int = 16, extra: list[str] | None = None, attempt: int = 1, tag: str = "",
