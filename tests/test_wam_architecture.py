@@ -285,6 +285,7 @@ def test_dual_system_prepare_and_extract():
             timestep,
             context=context,
             context_mask=context_mask,
+            action_valid=None,
             use_gradient_checkpointing=False,
             use_gradient_checkpointing_offload=False,
         )
@@ -369,10 +370,10 @@ def test_action_self_attention_rope_breaks_permutation_equivariance():
     x_perm = x[:, perm, :]
 
     with torch.no_grad():
-        out_plain = attn(x, freqs=no_rotation)
-        out_plain_perm = attn(x_perm, freqs=no_rotation)
-        out_rope = attn(x, freqs=freqs)
-        out_rope_perm = attn(x_perm, freqs=freqs)
+        out_plain = attn(x, freqs=no_rotation, attn_mask=None)
+        out_plain_perm = attn(x_perm, freqs=no_rotation, attn_mask=None)
+        out_rope = attn(x, freqs=freqs, attn_mask=None)
+        out_rope_perm = attn(x_perm, freqs=freqs, attn_mask=None)
 
     # Sanity: the no-rotation table is permutation-equivariant.
     assert torch.allclose(out_plain_perm, out_plain[:, perm, :], atol=1e-5)
@@ -412,7 +413,7 @@ def test_action_dit_joint_cross_attn_uses_rope():
     context, context_mask = _action_context(dit, 2)
     out = dit(
         actions, bridges, timestep, context=context, context_mask=context_mask,
-        use_gradient_checkpointing=False, use_gradient_checkpointing_offload=False,
+        action_valid=None, use_gradient_checkpointing=False, use_gradient_checkpointing_offload=False,
     )
     assert out.shape == (2, 5, 7)
 
@@ -581,6 +582,7 @@ def test_dual_system_joint_cross_attn_no_per_layer_state():
             torch.tensor([0.5]),
             context=context,
             context_mask=context_mask,
+            action_valid=None,
             use_gradient_checkpointing=False,
             use_gradient_checkpointing_offload=False,
         )
@@ -632,6 +634,7 @@ def test_dual_system_joint_cross_attn_passes_appended_proprio_context_to_action(
             latents=torch.randn(B, 16, 3, 2, 2),
             timestep=torch.tensor([0.5]),
             text=TextCondition(context=torch.randn(B, 3, 16), context_mask=torch.tensor([[True, True, False]])),
+            action_valid=None,
             use_gradient_checkpointing=False,
             use_gradient_checkpointing_offload=False,
         )
@@ -671,7 +674,7 @@ def test_action_dit_cross_attn_bridges_one_per_block():
     arch = _make_dual_system_cross_attn_fixture()
     ab = arch.action_backbone
     actions, bridges, timestep, context, context_mask = _dual_system_cross_attn_inputs(arch, 7)
-    kw = dict(context=context, context_mask=context_mask, use_gradient_checkpointing=False,
+    kw = dict(context=context, context_mask=context_mask, action_valid=None, use_gradient_checkpointing=False,
               use_gradient_checkpointing_offload=False)
 
     with torch.no_grad():

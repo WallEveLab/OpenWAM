@@ -84,8 +84,9 @@ class ActionSelfAttention(nn.Module):
         self.norm_q = RMSNorm(self.attn_hidden_dim, eps=eps)
         self.norm_k = RMSNorm(self.attn_hidden_dim, eps=eps)
 
-    def forward(self, x: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, freqs: torch.Tensor, attn_mask: torch.Tensor | None) -> torch.Tensor:
         """Args: x: (B, S, hidden_dim) action tokens. freqs: (S, attn_head_dim // 2) complex RoPE frequencies.
+        attn_mask: (B, 1, 1, S) bool key mask (True = a real step), or None = every step real (the fused kernel).
 
         Returns: (B, S, hidden_dim) attention output, projected back by ``o``.
         """
@@ -101,7 +102,7 @@ class ActionSelfAttention(nn.Module):
         k = rope_apply_1d(k, freqs)
         # the shared dispatcher takes packed heads (B, S, H*D) and returns the same layout
         q, k, v = (rearrange(t, "b n s d -> b s (n d)") for t in (q, k, v))
-        x = flash_attention(q, k, v, num_heads=self.num_heads)
+        x = flash_attention(q, k, v, num_heads=self.num_heads, attn_mask=attn_mask)
         return self.o(x)
 
 
@@ -189,11 +190,13 @@ class CrossAttnActionDiTBlock(nn.Module):
         freqs: torch.Tensor,
         context: torch.Tensor,
         context_mask: torch.Tensor,
+        self_attn_mask: torch.Tensor | None,
     ) -> torch.Tensor:
         """Args:
             x_action: (B, T_action, dim) action hidden state. x_video: (B, T_video, dim) projected bridge feature.
             t_mod: (B, 9, dim) timestep modulation. freqs: (T_action, head_dim // 2) complex RoPE frequencies.
             context: (B, L, dim) projected context. context_mask: (B, T_action, L) bool, True = attend.
+            self_attn_mask: (B, 1, 1, T_action) bool action-key mask (True = a real step), or None (every step).
 
         Returns: (B, T_action, dim) action hidden state after the block.
         """
@@ -202,7 +205,7 @@ class CrossAttnActionDiTBlock(nn.Module):
         ).chunk(9, dim=1)
 
         h = self.self_attn_norm(x_action) * (1 + scale_sa) + shift_sa
-        x_action = x_action + gate_sa * self.self_attn(h, freqs=freqs)
+        x_action = x_action + gate_sa * self.self_attn(h, freqs=freqs, attn_mask=self_attn_mask)
 
         h = self.bridge_attn_norm(x_action) * (1 + scale_ca) + shift_ca
         # The video bridge has no padded tokens: no mask.
@@ -551,6 +554,7 @@ class CrossAttnActionDiT(ActionDiT):
         *,
         context: torch.Tensor,
         context_mask: torch.Tensor,
+        action_valid: torch.Tensor | None,
         use_gradient_checkpointing: bool,
         use_gradient_checkpointing_offload: bool,
     ) -> torch.Tensor:
@@ -561,6 +565,8 @@ class CrossAttnActionDiT(ActionDiT):
             bridges: list of num_layers (B, T_video, video_dim) video hidden states, block i's bridge at index i.
             timestep: (B,) or (1,) action diffusion timestep.
             context: (B, L, text_dim) raw text/proprio context. context_mask: (B, L) bool, True = attend.
+            action_valid: (B, T_action) bool, True = a real action step (a False step is no self-attention key),
+                or None = every step real (inference; the self-attention keeps its fused kernel).
             use_gradient_checkpointing / use_gradient_checkpointing_offload: bool, per-block checkpointing
                 (only while training).
 
@@ -570,6 +576,8 @@ class CrossAttnActionDiT(ActionDiT):
         state = self.prepare_state(action_tokens, timestep, context=context, context_mask=context_mask)
         x = state.x_action
         self._validate_bridges(x, bridges)
+        # (B, 1, 1, T) key mask, broadcast over heads and query rows; built once for every block.
+        self_attn_mask = None if action_valid is None else action_valid.to(device=x.device, dtype=torch.bool)[:, None, None, :]
 
         for i, block in enumerate(self.blocks):
             x_video_i = self.video_projs[i](bridges[i])
@@ -583,6 +591,7 @@ class CrossAttnActionDiT(ActionDiT):
                 state.action_freqs,
                 state.context,
                 state.context_mask,
+                self_attn_mask,
             )
 
         return self.action_decoder(x)

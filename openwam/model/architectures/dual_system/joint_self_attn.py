@@ -63,6 +63,7 @@ class DualSystemSelfAttnArchitecture(BaseWAMArchitecture):
         text: TextCondition,
         proprio: Tensor,
         proprio_mask: Tensor,
+        action_valid: Optional[Tensor],
         use_gradient_checkpointing: bool,
         use_gradient_checkpointing_offload: bool,
     ) -> Tuple[Tensor, Tensor]:
@@ -81,6 +82,7 @@ class DualSystemSelfAttnArchitecture(BaseWAMArchitecture):
         vstate, astate = self._mot_driver.run_joint_loop(
             vstate,
             astate,
+            action_valid=action_valid,
             use_gradient_checkpointing=use_gradient_checkpointing,
             use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
         )

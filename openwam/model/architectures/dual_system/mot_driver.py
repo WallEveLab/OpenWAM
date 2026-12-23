@@ -25,6 +25,24 @@ if TYPE_CHECKING:
     from openwam.model.video_backbone.base import BlockLoopState, VideoBackbone
 
 
+def mask_action_keys(mask: Tensor, action_valid: Tensor) -> Tensor:
+    """Clear the key columns of padded action steps in a joint attention mask.
+
+    Args:
+        mask: (S_q, S_kv) or (B, 1, S_q, S_kv) bool joint mask, True = attend; the action block is its last K key
+            columns.
+        action_valid: (B, K) bool, True = a real action step.
+
+    Returns:
+        (B, 1, S_q, S_kv) bool: ``mask`` with column ``S_kv - K + k`` False for every query where step k is padded.
+    """
+    b, k = action_valid.shape
+    s_kv = mask.shape[-1]
+    # Every non-action key stays as the mask says; action keys follow the step validity.
+    keys = torch.cat([torch.ones(b, s_kv - k, dtype=torch.bool, device=mask.device), action_valid.to(mask.device)], 1)
+    return mask & keys.view(b, 1, 1, s_kv)
+
+
 class DualSystemMoTDriver:
     """Drives joint self-attention across a video backbone and an action backbone.
 
@@ -268,6 +286,7 @@ class DualSystemMoTDriver:
         vstate: "BlockLoopState",
         astate: "ActionDiTState",
         *,
+        action_valid: Optional[Tensor],
         use_gradient_checkpointing: bool = False,
         use_gradient_checkpointing_offload: bool = False,
     ) -> Tuple["BlockLoopState", "ActionDiTState"]:
@@ -277,6 +296,11 @@ class DualSystemMoTDriver:
         layer-invariant during one forward) and reuses them across layers. The
         two ``use_gradient_*`` flags are forwarded to :meth:`step` so each layer
         may opt into step-level activation checkpointing.
+
+        ``action_valid`` (B, K) bool (None = every action step real): a False step's key column is cleared for
+        every query row, so neither the video nor the other action tokens read a padded action step. The action
+        block is always the last K key columns (any family's prefix keys come first), so this is family-agnostic;
+        the per-layer masks become (B, 1, S_q, S_kv).
         """
         # Action tokens in the joint sequence.
         s_action = astate.x_action.shape[1]
@@ -286,6 +310,8 @@ class DualSystemMoTDriver:
             raise ValueError(
                 f"build_joint_attention_masks returned {len(layer_masks)} masks for {self.num_layers} layers"
             )
+        if action_valid is not None:
+            layer_masks = [mask_action_keys(m, action_valid) for m in layer_masks]
 
         for layer_id in range(self.num_layers):
             vstate, astate = self.step(

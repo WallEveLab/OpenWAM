@@ -110,7 +110,7 @@ def test_action_dit_forward_shape():
 
     out = dit(
         actions, bridges, timestep, context=context, context_mask=context_mask,
-        use_gradient_checkpointing=False, use_gradient_checkpointing_offload=False,
+        action_valid=None, use_gradient_checkpointing=False, use_gradient_checkpointing_offload=False,
     )
     assert out.shape == (2, 5, 7)
 
@@ -145,11 +145,11 @@ def test_action_dit_joint_cross_attn_context_shape_and_effect():
     with torch.no_grad():
         out_a = dit(
             actions, bridges, timestep, context=context_a, context_mask=context_mask,
-            use_gradient_checkpointing=False, use_gradient_checkpointing_offload=False,
+            action_valid=None, use_gradient_checkpointing=False, use_gradient_checkpointing_offload=False,
         )
         out_b = dit(
             actions, bridges, timestep, context=context_b, context_mask=context_mask,
-            use_gradient_checkpointing=False, use_gradient_checkpointing_offload=False,
+            action_valid=None, use_gradient_checkpointing=False, use_gradient_checkpointing_offload=False,
         )
 
     assert out_a.shape == (2, 5, 7)

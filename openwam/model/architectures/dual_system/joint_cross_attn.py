@@ -72,6 +72,7 @@ class DualSystemCrossAttnArchitecture(BaseWAMArchitecture):
         text: TextCondition,
         proprio: Tensor,
         proprio_mask: Tensor,
+        action_valid: Optional[Tensor],
         use_gradient_checkpointing: bool,
         use_gradient_checkpointing_offload: bool,
     ) -> Tuple[Tensor, Tensor]:
@@ -100,6 +101,8 @@ class DualSystemCrossAttnArchitecture(BaseWAMArchitecture):
             action_timestep,
             context=action_text.context,
             context_mask=action_text.context_mask,
+            # The video stream never sees the action here; only the ActionDiT self-attention needs the step mask.
+            action_valid=action_valid,
             use_gradient_checkpointing=use_gradient_checkpointing,
             use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
         )

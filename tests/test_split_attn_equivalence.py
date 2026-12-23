@@ -147,7 +147,7 @@ def _self_attn_block_reference(block, x, t_mod, freqs, context, context_mask):
     chunks = (block.modulation.to(dtype=t_mod.dtype, device=t_mod.device) + t_mod).chunk(6, dim=1)
     shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = chunks
     attn_input = block.self_attn_norm(x) * (1 + scale_msa) + shift_msa
-    x = x + gate_msa * block.self_attn(attn_input, freqs=freqs)
+    x = x + gate_msa * block.self_attn(attn_input, freqs=freqs, attn_mask=None)
     x = x + block.cross_attn(block.context_attn_norm(x), context, ctx_mask=context_mask)
     mlp_input = block.ffn_norm(x) * (1 + scale_mlp) + shift_mlp
     return x + gate_mlp * block.ffn(mlp_input)

@@ -142,7 +142,7 @@ def test_driver_step_calls_both_backbones():
 
     try:
         with torch.no_grad():
-            driver.run_joint_loop(vstate, astate)
+            driver.run_joint_loop(vstate, astate, action_valid=None)
     finally:
         vb.pre_attn_at_layer = orig_v_pre
         vb.post_attn_at_layer = orig_v_post
@@ -188,7 +188,7 @@ def test_driver_forwards_action_stream_unchanged_when_attention_is_identity():
 
     vstate, astate = _make_states(vb, ab, B=1, s_video=4, s_action=3)
     with torch.no_grad():
-        vstate2, astate2 = driver.run_joint_loop(vstate, astate)
+        vstate2, astate2 = driver.run_joint_loop(vstate, astate, action_valid=None)
     assert vstate2.hidden_states.shape == (1, 4, 32)
     pred = ab.extract_prediction(astate2)
     assert pred.shape == (1, 3, ab.action_dim)
@@ -235,7 +235,7 @@ def test_driver_handles_heterogeneous_hidden_dim_end_to_end():
         grid_width=1,
     )
     with torch.no_grad():
-        vstate2, astate2 = driver.run_joint_loop(vstate, astate)
+        vstate2, astate2 = driver.run_joint_loop(vstate, astate, action_valid=None)
     # Each modality stays at its own hidden width post-split.
     assert vstate2.hidden_states.shape == (B, s_video, vb.dim)
     pred = ab.extract_prediction(astate2)
@@ -275,7 +275,7 @@ def test_driver_mutual_mask_does_couple_video_to_action():
             grid_width=1,
         )
         with torch.no_grad():
-            vstate2, _ = driver.run_joint_loop(vstate, astate)
+            vstate2, _ = driver.run_joint_loop(vstate, astate, action_valid=None)
         return vstate2.hidden_states
 
     out_a = _run(action_seed=1)
@@ -317,7 +317,7 @@ def test_action_uses_own_projected_text_context():
             grid_width=1,
         )
         with torch.no_grad():
-            _, astate2 = driver.run_joint_loop(vstate, astate)
+            _, astate2 = driver.run_joint_loop(vstate, astate, action_valid=None)
         return astate2.x_action
 
     ctx_a = torch.randn(B, T_ctx, ab.text_dim, generator=torch.Generator().manual_seed(11))
@@ -372,7 +372,7 @@ def test_driver_step_checkpoint_matches_non_checkpoint_forward_and_backward():
     leaf_v1 = (
         vstate1.hidden_states
     )  # leaf tensor with requires_grad=True; ``vstate.hidden_states`` is rebound during the loop
-    vstate1, astate1 = driver.run_joint_loop(vstate1, astate1, use_gradient_checkpointing=False)
+    vstate1, astate1 = driver.run_joint_loop(vstate1, astate1, action_valid=None, use_gradient_checkpointing=False)
     loss1 = vstate1.hidden_states.float().pow(2).sum() + astate1.x_action.float().pow(2).sum()
     loss1.backward()
     grad_q1 = ab.blocks[0].self_attn.q.weight.grad.detach().clone()
@@ -383,7 +383,7 @@ def test_driver_step_checkpoint_matches_non_checkpoint_forward_and_backward():
     ab.zero_grad(set_to_none=True)
     vstate2, astate2 = _build_run_inputs(vb, ab, B=B, s_video=s_video, s_action=s_action, seed=7)
     leaf_v2 = vstate2.hidden_states
-    vstate2, astate2 = driver.run_joint_loop(vstate2, astate2, use_gradient_checkpointing=True)
+    vstate2, astate2 = driver.run_joint_loop(vstate2, astate2, action_valid=None, use_gradient_checkpointing=True)
     loss2 = vstate2.hidden_states.float().pow(2).sum() + astate2.x_action.float().pow(2).sum()
     loss2.backward()
     grad_q2 = ab.blocks[0].self_attn.q.weight.grad.detach().clone()
@@ -423,8 +423,8 @@ def test_driver_step_checkpoint_no_op_in_eval_mode():
     vstate2, astate2 = _build_run_inputs(vb, ab, B=1, s_video=4, s_action=3, seed=11)
 
     with torch.no_grad():
-        vstate1, astate1 = driver.run_joint_loop(vstate1, astate1, use_gradient_checkpointing=False)
-        vstate2, astate2 = driver.run_joint_loop(vstate2, astate2, use_gradient_checkpointing=True)
+        vstate1, astate1 = driver.run_joint_loop(vstate1, astate1, action_valid=None, use_gradient_checkpointing=False)
+        vstate2, astate2 = driver.run_joint_loop(vstate2, astate2, action_valid=None, use_gradient_checkpointing=True)
 
     assert torch.allclose(vstate1.hidden_states, vstate2.hidden_states, atol=1e-6)
     assert torch.allclose(astate1.x_action, astate2.x_action, atol=1e-6)

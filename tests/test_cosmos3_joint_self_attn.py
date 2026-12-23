@@ -179,7 +179,7 @@ def test_driver_video_blind_to_action_matches_run_block_loop(padded_und):
 
         joint = _build_state(net, ids, lat, padded_und=padded_und)
         astate = types.SimpleNamespace(x_action=torch.randn(1, 5, MINI["hidden_size"]))
-        joint_v, joint_a = driver.run_joint_loop(joint, astate)
+        joint_v, joint_a = driver.run_joint_loop(joint, astate, action_valid=None)
 
     diff = (joint_v.hidden_states - ref.hidden_states).abs().max().item()
     assert diff < 1e-5, f"action-blind video stream deviates from run_block: {diff}"
@@ -252,7 +252,7 @@ def test_joint_loop_keeps_padded_und_keys_out(n_clean):
             x_action=torch.arange(2 * 3 * MINI["hidden_size"]).float().view(2, 3, -1) * 1e-2
         )
         with torch.no_grad():
-            v, a = driver.run_joint_loop(state, astate)
+            v, a = driver.run_joint_loop(state, astate, action_valid=None)
         outs.append((v.hidden_states, a.x_action))
 
     d_video = (outs[0][0] - outs[1][0]).abs().max().item()

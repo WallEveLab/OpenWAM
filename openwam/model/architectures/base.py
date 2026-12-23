@@ -577,6 +577,9 @@ class BaseWAMArchitecture(ABC, nn.Module):
         action_noise = torch.randn_like(batch.action)
         noisy_actions = action_scheduler.add_noise(batch.action, action_noise, action_sigmas.view(B, 1, 1))
         action_target = action_scheduler.training_target(batch.action, action_noise)
+        # A step with every dim padded (an atomic window's zero tail) is no real action: it is kept out of the
+        # attention as a key, like it is kept out of the loss. Held steps (repeated targets) are real.
+        action_valid = (~batch.action_is_pad).any(dim=-1)
 
         # --- Joint forward pass ---
         # ``self(...)`` (not ``self.forward``) so nn.Module.__call__ fires architecture-level hooks.
@@ -588,6 +591,7 @@ class BaseWAMArchitecture(ABC, nn.Module):
             text=text,
             proprio=batch.proprio,
             proprio_mask=batch.proprio_mask,
+            action_valid=action_valid,
             use_gradient_checkpointing=self.train_options.use_gradient_checkpointing,
             use_gradient_checkpointing_offload=self.train_options.use_gradient_checkpointing_offload,
         )
@@ -745,6 +749,8 @@ class BaseWAMArchitecture(ABC, nn.Module):
                 text=text,
                 proprio=proprio,
                 proprio_mask=proprio_mask,
+                # Inference generates the whole chunk: every action step is real, no action key mask.
+                action_valid=None,
                 use_gradient_checkpointing=False,
                 use_gradient_checkpointing_offload=False,
             )
@@ -851,6 +857,7 @@ class BaseWAMArchitecture(ABC, nn.Module):
         text: "TextCondition",
         proprio: Tensor,
         proprio_mask: Tensor,
+        action_valid: Optional[Tensor],
         use_gradient_checkpointing: bool,
         use_gradient_checkpointing_offload: bool,
     ) -> Tuple[Tensor, Tensor]:
@@ -870,6 +877,10 @@ class BaseWAMArchitecture(ABC, nn.Module):
             proprio: (B, H, D) normalized proprio (``build_contexts`` turns it into context tokens; a
                 ``backbone_stream`` family also embeds it in its own stream).
             proprio_mask: (B, H, D) bool, True = real entry.
+            action_valid: (B, K) bool, True = a real action step (training: ``(~action_is_pad).any(-1)``); a False
+                step is never read as an attention key (by the action tokens, nor by the video in
+                ``joint_self_attn``). None = every step is real and no mask is added (inference: the whole chunk
+                is generated), so the attention runs exactly as without the argument.
             use_gradient_checkpointing / use_gradient_checkpointing_offload: bool (training: ``train_options``;
                 inference: False).
         """
