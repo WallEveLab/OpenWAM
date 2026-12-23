@@ -296,7 +296,8 @@ def test_required_clean_attention_checked_by_resolve_config(longlive_cfg):
             "common": {"action_dim": 48, "state_dim": 48},
             "dataloader": {"history_offsets": [-20, 0], "future_offsets": [4, 8, 12, 16], "num_frames": 33,
                            "history_sampling": "fixed", "history_window": 100,
-                           "caption_dropout_p": 0.0},
+                           "caption_dropout_p": 0.0, "window_stride": 1, "sampling": "episode",
+                           "atomic_sampling": None},
             "model": {
                 "architecture": {"variant": "joint_self_attn", "bridge_interval": 1,
                                  "history_encoding": "per_frame", "clean_attention": clean,

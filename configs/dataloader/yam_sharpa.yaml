@@ -48,7 +48,30 @@ history_window: 100
 # Caption dropout (train split only): the prompt becomes "" with this probability, drawn from the same per-sample
 # (seed, epoch, idx) RNG after the history offsets. Launch scripts set the backbone's recipe value (GE 0.06, flux 0.1).
 caption_dropout_p: 0.0
+# Rows between consecutive window starts of an episode (int >= 1); must be 1 with sampling: atomic.
 window_stride: 1
+
+# ── Which windows are sampled ────────────────────────────────────────────────
+# episode = every window_stride-th frame of an episode whose next num_frames rows exist; targets always full, the
+#           episode's task as prompt; atomic_sampling must be null.
+# atomic  = the anchors of each source's meta/atomic_steps.parquet (frames of success atomic steps); the targets
+#           stop at the step end + transition_frames, the prompt is drawn per sample (train split only; every
+#           source needs the label file). openwam/dataloader/window_plans.py.
+sampling: episode
+# null with sampling: episode. With sampling: atomic, a block with exactly these keys:
+#   min_remaining_frames: int >= 1, frames from the anchor (inclusive) to its step end an anchor needs
+#                         (1 = every frame of a success step, its last one too).
+#   transition_frames: int >= 0, frames past the step end any window may take as action targets (the start of the
+#                      next step), never into a fail / unlabeled frame or past the episode (0 = stop at the step end).
+#   min_step_actions: int in [min_remaining_frames, num_frames - 1]; a window whose prompt names the step
+#                     (goal_and_step, step) with fewer real targets repeats the last one up to this count (= hold
+#                     that pose; real, supervised, attended steps). Goal-only windows are never filled. The rest
+#                     of the chunk is zero, masked from the loss (and from attention).
+#   text_mode_probabilities: {goal_and_step, step, goal}: each in [0, 1], sum 1 (0 = never used).
+#                            goal_and_step = "GOAL: <task> STEP: <step text>", step = "<step text>", goal = "<task>".
+#   level_probabilities: [p1, p2, p3, p4], each in [0, 1], sum 1: which of level1..level4 a step text uses.
+#   require_all_episodes_labeled: bool, true = raise when an episode has no step rows; false = it has no anchors.
+atomic_sampling: null
 
 # ── Rendering: cameras stacked top-to-bottom ─────────────────────────────────
 # 2 x (240x320) → 480x320 canvas (150 tokens per latent).

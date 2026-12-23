@@ -345,18 +345,28 @@ class LeRobotV3Reader:
     # ----- action / proprio finalization -----------------------------------
 
     def _finalize_action(self, action_rows: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """Scatter a window's normalized raw action into the model width and build its mask.
+        """Scatter a window's normalized raw action into the model width, pad it to the chunk and build its mask.
 
         Args:
-            action_rows: (n >= num_frames - 1, ACTION_REPR_DIM) normalized raw action, row k = target t+k.
+            action_rows: (n, ACTION_REPR_DIM) normalized raw action of the window's n targets,
+                1 <= n <= num_frames - 1, row k = the k-th target.
 
         Returns:
-            action (num_frames - 1, ACTION_DIM) float32 and its mask (num_frames - 1, ACTION_DIM) bool: the
-            per-dim mask of the scatter on every step (every window is full, see ``min_window_len``).
+            action (num_frames - 1, ACTION_DIM) float32 and its mask (num_frames - 1, ACTION_DIM) bool: the first n
+            steps carry the scatter's per-dim mask; the steps after them are zero and fully masked (a padded step:
+            every dim False).
         """
-        rows = np.asarray(action_rows[: self._num_frames - 1], dtype=np.float32)
-        action, dim_mask = map_to_unify(rows, self._dst_index, self.ACTION_DIM)
-        return action, np.repeat(dim_mask[None], len(action), axis=0)
+        horizon = self._num_frames - 1
+        rows = np.asarray(action_rows, dtype=np.float32)
+        if not 1 <= len(rows) <= horizon:
+            raise ValueError(f"{self.DATASET_NAME}({self._dataset_id}): {len(rows)} action targets, need 1..{horizon}")
+        real, dim_mask = map_to_unify(rows, self._dst_index, self.ACTION_DIM)
+        # Real targets first, then zero rows with an all-False mask (no loss, no attention).
+        action = np.zeros((horizon, self.ACTION_DIM), dtype=real.dtype)
+        mask = np.zeros((horizon, self.ACTION_DIM), dtype=bool)
+        action[: len(real)] = real
+        mask[: len(real)] = dim_mask
+        return action, mask
 
     def _finalize_proprio(self, proprio_rows: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """Scatter the normalized proprio rows into the model width and build their mask.

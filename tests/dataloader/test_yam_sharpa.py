@@ -188,6 +188,8 @@ def _cfg(sources: dict, **overrides):
         "caption_dropout_p": 0.0,
         "seed": 0,
         "window_stride": 1,
+        "sampling": "episode",
+        "atomic_sampling": None,
         "normalization_stats_path": None,
         "color_jitter": _JITTER,
     }
@@ -322,7 +324,9 @@ def test_fps_must_match_info_json(source):
         build_dataset(_cfg({"a": (root, 1.0)}, fps=30), "train")
 
 
-@pytest.mark.parametrize("key", ["seed", "num_frames", "sources.a.weight", "sources.a.enabled", "color_jitter.saturation"])
+@pytest.mark.parametrize(
+    "key", ["seed", "num_frames", "sources.a.weight", "sources.a.enabled", "color_jitter.saturation", "sampling"]
+)
 def test_from_config_requires_every_key(source, key):
     # No hidden defaults: a config missing any key the dataset reads fails instead of silently using a value.
     root, _ = source

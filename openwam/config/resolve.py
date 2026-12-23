@@ -14,7 +14,8 @@ Latent layout of one sample (H history frames, the last one is the current frame
 
 It also runs the cross-block checks (attention keys, joint_self_attn bridge_interval, proprio routing,
 random-history window) and validates the
-dataloader's sampling keys (``history_sampling`` / ``history_window`` / ``caption_dropout_p``) in this one place: the
+dataloader's sampling keys (``history_sampling`` / ``history_window`` / ``caption_dropout_p`` / ``sampling`` /
+``atomic_sampling``) in this one place: the
 dataset reads them without re-checking. The ``training`` switches (mixed_precision, lr_scheduler, the null-means-off
 step / clip knobs, the checkpoint-source paths) are checked here too, so the trainer reads them as written.
 """
@@ -38,6 +39,8 @@ UNVERIFIED_VA_MODES = ("action_sees_video", "video_sees_action", "isolated")
 # How the train split picks the history rows: always ``history_offsets``, or per sample H-1 random rows of the
 # past ``history_window`` rows + frame t. Val and deploy always use ``history_offsets``.
 HISTORY_SAMPLINGS = ("fixed", "random")
+# Which windows the dataset serves: whole episodes, or the anchors of the atomic step labels (train only).
+SAMPLINGS = ("episode", "atomic")
 # training.lr_scheduler values besides null (= constant LR).
 LR_SCHEDULERS = ("cosine",)
 # Training knobs where null = off / no limit; a set value must be > 0 (0 is not a second spelling of "off").
@@ -258,6 +261,38 @@ def _check_training(training: DictConfig) -> None:
             raise ValueError(f'training.{key}="": use null to leave it unset')
 
 
+def _check_sampling(dl: DictConfig) -> None:
+    """Check ``dataloader.sampling`` / ``atomic_sampling`` (the dataset reads them without re-checking the pairing).
+
+    Args:
+        dl: ``cfg.dataloader`` (``sampling``, ``atomic_sampling``, ``num_frames``, ``window_stride``).
+
+    Returns:
+        None. ValueError for an unknown mode, a block / null that does not match the mode, an invalid atomic
+        block (``AtomicSamplingConfig`` validates every key), ``min_step_actions`` beyond the action chunk, or a
+        ``window_stride`` other than 1 with atomic sampling (every anchor is a window; a stride would be ignored).
+    """
+    from openwam.dataloader.utils.atomic_labels import AtomicSamplingConfig
+
+    mode, block = dl.sampling, dl.atomic_sampling
+    if mode not in SAMPLINGS:
+        raise ValueError(f"dataloader.sampling must be one of {SAMPLINGS}, got {mode!r}")
+    if mode == "episode":
+        if block is not None:
+            raise ValueError("dataloader.atomic_sampling must be null with dataloader.sampling=episode")
+        return
+    if block is None:
+        raise ValueError("dataloader.sampling=atomic needs the dataloader.atomic_sampling block")
+    rules = AtomicSamplingConfig(**OmegaConf.to_container(block))
+    horizon = int(dl.num_frames) - 1
+    if rules.min_step_actions > horizon:
+        raise ValueError(
+            f"dataloader.atomic_sampling.min_step_actions={rules.min_step_actions} exceeds the action chunk ({horizon})"
+        )
+    if int(dl.window_stride) != 1:
+        raise ValueError(f"dataloader.sampling=atomic uses every anchor: window_stride must be 1, got {dl.window_stride}")
+
+
 def _check_caption_dropout(dl: DictConfig) -> None:
     """Check ``dataloader.caption_dropout_p`` (the dataset reads it without re-checking).
 
@@ -303,6 +338,7 @@ def resolve_config(cfg: DictConfig) -> DictConfig:
     # After the layout: history_offsets is known to hold at least frame t.
     _check_history_sampling(dl)
     _check_caption_dropout(dl)
+    _check_sampling(dl)
     # A saved config.yaml (deploy / resume) carries the layout; a composed launch config does not.
     if "layout" in cfg.common:
         # Re-resolving a saved config: the stored layout must be exactly the derived one.
@@ -320,4 +356,4 @@ def resolve_config(cfg: DictConfig) -> DictConfig:
     return cfg
 
 
-__all__ = ["HISTORY_SAMPLINGS", "latent_layout", "resolve_config"]
+__all__ = ["HISTORY_SAMPLINGS", "SAMPLINGS", "latent_layout", "resolve_config"]

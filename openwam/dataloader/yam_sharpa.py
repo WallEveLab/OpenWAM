@@ -14,9 +14,15 @@ Per sample (anchor = the current frame t):
   chest, 2 x 240x320 → 480x320). ``history_offsets: [0]`` is the first-frame layout.
 * proprio: the history rows (H, D), each wrist re-expressed in the frame-t ego
   camera (the action's frame).
-* action: representation of targets ``t .. t+num_frames-2`` w.r.t. frame t.
+* action: representation of the window's targets w.r.t. frame t, padded to the num_frames-1 chunk (padded steps
+  are zero and fully masked).
 
-A window is only drawn where every future / action row exists. ``history_sampling: random`` (train split
+Which windows exist is ``dataloader.sampling`` (:mod:`openwam.dataloader.window_plans`): ``episode`` = every
+stride-th frame whose rows t .. t+num_frames-1 all exist (targets t .. t+num_frames-2, always full, the episode's
+task as prompt); ``atomic`` = the anchors of ``meta/atomic_steps.parquet`` (targets stop at the step end +
+``transition_frames``, a step-text window repeats its last target up to ``min_step_actions``, the prompt is drawn
+per sample). Future frames past the episode end repeat its last frame (only atomic windows reach it).
+``history_sampling: random`` (train split
 only) replaces the fixed history offsets per sample by H-1 random rows of the past ``history_window`` rows plus
 frame t, drawn from the sample's ``(seed, epoch, idx)`` RNG; val keeps ``history_offsets`` (the layout deploy serves).
 
@@ -38,12 +44,14 @@ from typing import Any, Callable, ClassVar, Dict, List, Optional, Sequence, Tupl
 import numpy as np
 import torch
 import torch.distributed as dist
+from omegaconf import OmegaConf
 
 from openwam.dataloader.bases import BaseDataset, LeRobotV3Reader
 from openwam.dataloader.transforms.multiview import assemble_vstack_layout
 from openwam.dataloader.utils.normalization import apply_normalization, load_stats_file, normalization_on
 from openwam.dataloader.utils.sparse_history import history_rows, sample_history_offsets
 from openwam.dataloader.utils.unify_action import UNIFY_DIM, parse_unify_spec
+from openwam.dataloader.utils.atomic_labels import AtomicSamplingConfig
 from openwam.dataloader.utils.video_io import decode_video_frames as _decode_video_frames
 from openwam.dataloader.utils.yam_sharpa_repr import (
     ACTION_COL,
@@ -62,6 +70,7 @@ from openwam.dataloader.utils.yam_sharpa_repr import (
     unify_action_map,
     validate_repr,
 )
+from openwam.dataloader.window_plans import AtomicWindows, EpisodeWindows
 
 logger = logging.getLogger(__name__)
 
@@ -152,6 +161,8 @@ class YamSharpaDataset(LeRobotV3Reader):
         "future_offsets",
         "history_sampling",
         "history_window",
+        "sampling",
+        "atomic_sampling",
     )
 
     def __init__(
@@ -173,6 +184,8 @@ class YamSharpaDataset(LeRobotV3Reader):
         future_offsets: Sequence[int],
         history_sampling: str,
         history_window: int,
+        sampling: str,
+        atomic_sampling: Optional[AtomicSamplingConfig],
     ):
         """
         Args:
@@ -194,6 +207,10 @@ class YamSharpaDataset(LeRobotV3Reader):
                 sample, H-1 distinct random rows of the past ``history_window`` rows + frame t; val stays fixed).
                 ``resolve_config`` validates the value and that the window covers ``history_offsets``.
             history_window: int, rows back the random history may reach (100 = 5 s at 20 Hz); unused when fixed.
+            sampling: str, which windows the reader serves: ``episode`` | ``atomic`` (train split only); see
+                :mod:`openwam.dataloader.window_plans`. ``resolve_config`` validates it.
+            atomic_sampling: AtomicSamplingConfig with ``atomic``, None with ``episode`` (``resolve_config`` checks
+                the pairing).
         """
         action_mode = validate_repr(action_mode)
         history, future = _validate_sparse_offsets(history_offsets, future_offsets)
@@ -224,6 +241,30 @@ class YamSharpaDataset(LeRobotV3Reader):
         self._history_sampling = str(history_sampling)
         self._history_window = int(history_window)
         self._check_schema(fps)
+        # The window planner: the one place dataloader.sampling is read.
+        episode_prompts = self._episode_prompts()
+        if sampling == "episode":
+            self._windows = EpisodeWindows(
+                self._cum_n_starts,
+                self._window_stride,
+                self._eps_df["length"].to_numpy(dtype=np.int64),
+                episode_prompts,
+                super().all_prompts(),
+            )
+        elif sampling == "atomic":
+            if split != "train":
+                raise ValueError(f"YamSharpa({dataset_id}): sampling=atomic is train-only, got split={split!r}")
+            self._windows = AtomicWindows(
+                str(self._dataset_dir),
+                self._fps,
+                self._eps_df["episode_index"].to_numpy(dtype=np.int64),
+                self._eps_df["length"].to_numpy(dtype=np.int64),
+                episode_prompts,
+                atomic_sampling,
+                self._dataset_id,
+            )
+        else:
+            raise ValueError(f"dataloader.sampling must be 'episode' or 'atomic', got {sampling!r}")
         self._select_augmentations(train=split == "train")
 
     def _check_schema(self, fps: int) -> None:
@@ -256,6 +297,35 @@ class YamSharpaDataset(LeRobotV3Reader):
         # Each camera gets an equal-height tile of the canvas.
         if self._height % len(self._cameras):
             raise ValueError(f"YamSharpa: height={self._height} must split evenly over {len(self._cameras)} cameras")
+
+    def _episode_prompts(self) -> List[str]:
+        """The task prompt of every episode (an episode must hold exactly one ``task_index``).
+
+        Returns:
+            list of E str in reader order (``_resolve_prompt`` of the episode's task index).
+        """
+        prompts = []
+        lengths = self._eps_df["length"].to_numpy(dtype=np.int64)
+        for ep_local in range(len(self._eps_df)):
+            row = self._eps_df.iloc[ep_local]
+            table = self._data_tables[(int(row["data/chunk_index"]), int(row["data/file_index"]))]
+            rows = table.slice(int(self._ep_data_row_offset[ep_local]), int(lengths[ep_local]))
+            tasks = np.unique(rows.column("task_index").to_numpy())
+            if len(tasks) != 1:
+                raise ValueError(
+                    f"YamSharpa({self._dataset_id}): episode {int(row['episode_index'])} has task indices "
+                    f"{tasks.tolist()}, expected exactly one"
+                )
+            prompts.append(self._resolve_prompt(int(tasks[0])))
+        return prompts
+
+    def __len__(self) -> int:
+        """Returns: int, the planner's window count (whole-episode windows or atomic anchors)."""
+        return len(self._windows)
+
+    def all_prompts(self) -> List[str]:
+        """Returns: sorted list[str], every prompt a sample of this reader can carry (the planner's list)."""
+        return self._windows.all_prompts()
 
     def _select_augmentations(self, train: bool) -> None:
         """The base's train-only augmentations plus random history (the base's single split rule, extended).
@@ -291,11 +361,10 @@ class YamSharpaDataset(LeRobotV3Reader):
         """Normalized raw action for the window.
 
         Args:
-            win: DataFrame, the full window: rows t .. t+num_frames-1 of one episode (every row exists).
+            win: DataFrame, the n target rows of the window (row 0 = frame t, the anchor), n <= num_frames-1.
 
         Returns:
-            (num_frames, D) normalized raw action; row k is the target at t+k w.r.t. anchor row 0
-            (``_finalize_action`` keeps the first num_frames-1).
+            (n, D) normalized raw action; row k is target row k w.r.t. anchor row 0.
         """
         state = np.stack(win[STATE_COL].values)
         joints = np.stack(win[JOINT_COL].values)
@@ -320,36 +389,44 @@ class YamSharpaDataset(LeRobotV3Reader):
 
         Args:
             idx: int in [0, len).
-            rng: numpy Generator of this sample (draws the random history offsets, then the color-jitter factors).
+            rng: numpy Generator of this sample (draws the planner's text choice (atomic), the random history
+                offsets, then the color-jitter factors).
 
         Returns:
             dict with ``video`` (H+F PIL images: history then future), ``proprio`` (H, D) + ``proprio_mask``
             (H, D), ``action`` (num_frames-1, D) + ``action_mask`` (num_frames-1, D) and ``prompt``.
         """
-        # Window idx -> (episode, window start row ``offset`` inside it).
-        ep_local = int(np.searchsorted(self._cum_n_starts, idx, side="right") - 1)
-        offset = (idx - int(self._cum_n_starts[ep_local])) * self._window_stride
+        # The planner decides the window: episode, anchor frame t, action bound, prompt (atomic: drawn from rng).
+        plan = self._windows.plan(idx, rng)
+        ep_local, t = plan.ep_local, plan.anchor
         row = self._eps_df.iloc[ep_local]
         table = self._data_tables[(int(row["data/chunk_index"]), int(row["data/file_index"]))]
         ep_row0 = int(self._ep_data_row_offset[ep_local])
+        ep_len = int(row["length"])
+        if not t < plan.action_end <= ep_len:
+            raise ValueError(f"YamSharpa({self._dataset_id}): bad window t={t} action_end={plan.action_end} len={ep_len}")
 
-        # Action rows t .. t+num_frames-1 always exist (the base's min_window_len).
-        win = table.slice(ep_row0 + offset, self._num_frames).to_pandas()
-        prompt = self._resolve_prompt(int(win["task_index"].iloc[0]))
+        # Targets: the real frames t .. min(t+K, action_end)-1, then the last one repeated (hold) up to
+        # min_action_frames; _finalize_action pads the rest of the chunk with masked zeros.
+        real = np.arange(t, min(t + self._num_frames - 1, plan.action_end), dtype=np.int64)
+        hold = np.full(max(plan.min_action_frames - len(real), 0), real[-1], dtype=np.int64)
+        win = table.take(ep_row0 + np.concatenate([real, hold])).to_pandas()
         action, action_mask = self._finalize_action(self._action_rows(win))
 
-        # This sample's offsets (fixed, or drawn first in random mode); rows then clamp to the episode start (row 0:
+        # This sample's offsets (fixed, or drawn in random mode); rows then clamp to the episode start (row 0:
         # repeat the first frame), the same rule deploy uses.
-        hist_rows = history_rows(offset, self._draw_history_offsets(rng), 0)
+        hist_rows = history_rows(t, self._draw_history_offsets(rng), 0)
         lo = int(hist_rows.min())
-        hist_tab = table.slice(ep_row0 + lo, offset - lo + 1).to_pandas()
+        hist_tab = table.slice(ep_row0 + lo, t - lo + 1).to_pandas()
         hist = hist_tab.iloc[hist_rows - lo]
-        # Anchor = frame t (window row 0): history proprio goes into its ego camera, like the action.
+        # Anchor = frame t (target row 0): history proprio goes into its ego camera, like the action.
         proprio, proprio_mask = self._finalize_proprio(self._proprio_history(hist, win[CAM_POSE_COL].values[0]))
 
-        # Video indices are relative to the window start ``offset`` (history ones are <= 0).
-        rel = np.concatenate([hist_rows - offset, self._future_offsets]).astype(np.int64)
-        video = self._decode_window_video(row, ep_local, offset, rel, idx)
+        # Video indices are relative to t (history ones are <= 0); future frames past the episode end repeat its
+        # last frame.
+        future = np.minimum(t + self._future_offsets, ep_len - 1) - t
+        rel = np.concatenate([hist_rows - t, future]).astype(np.int64)
+        video = self._decode_window_video(row, ep_local, t, rel, idx)
         if self._color_jitter is not None:
             # Same jitter factors across all H+F frames, drawn after the history offsets.
             video = self._color_jitter.apply(video, rng)
@@ -360,7 +437,7 @@ class YamSharpaDataset(LeRobotV3Reader):
             "action_mask": torch.from_numpy(action_mask),
             "proprio": torch.from_numpy(proprio).float(),
             "proprio_mask": torch.from_numpy(proprio_mask),
-            "prompt": prompt,
+            "prompt": plan.prompt,
         }
 
     def _proprio_history(self, hist, anchor_cam16) -> np.ndarray:
@@ -390,8 +467,8 @@ class YamSharpaDataset(LeRobotV3Reader):
         Args:
             row: episodes-table row (video chunk / file indices).
             ep_local: int, episode position in this reader.
-            offset: int, window start inside the episode.
-            real_local_indices: (N,) int, sampled frame offsets relative to the window start.
+            offset: int, frame t inside the episode (the anchor the indices are relative to).
+            real_local_indices: (N,) int, sampled frame offsets relative to frame t.
             idx: int, sample index (error messages only).
 
         Returns:
@@ -432,8 +509,9 @@ class MultiYamSharpaDataset(BaseDataset):
     Each index draws a source with probability ``weight_i / sum(weight)`` and a
     uniformly random window of that source, from an RNG seeded by
     ``(seed, epoch, idx)`` — stateless per index, so DataLoader workers agree.
-    Draw order of that RNG: source, window, the source's random history offsets
-    (random mode only), its color-jitter factors (jitter on only), then caption
+    Draw order of that RNG: source, window, the window's text choice (``sampling:
+    atomic`` only: mode, level), the source's random history offsets (random mode
+    only), its color-jitter factors (jitter on only), then caption
     dropout (the prompt becomes ``""`` with probability ``caption_dropout_p``).
     ``len`` is the total window count of all sources (one epoch = that many
     draws). ``set_epoch`` re-draws; it reaches worker copies only with
@@ -598,6 +676,9 @@ class MultiYamSharpaDataset(BaseDataset):
         # Shared reader kwargs: every key is required (a missing one raises); null values pass through as-is.
         kwargs: Dict[str, Any] = {key: config[key] for key in YamSharpaDataset.CONFIG_KEYS}
         kwargs["split"] = split
+        # null = episode sampling (resolve_config pairs it with dataloader.sampling); a block = the atomic rules.
+        if config.atomic_sampling is not None:
+            kwargs["atomic_sampling"] = AtomicSamplingConfig(**OmegaConf.to_container(config.atomic_sampling))
 
         # Normalization on / off is decided here, once: the readers get the (action, state) normalizer pair.
         normalize_mode, raw_path = config.normalize_mode, config.normalization_stats_path

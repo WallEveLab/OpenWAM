@@ -55,6 +55,9 @@ CKPT_CFG = {
         "history_sampling": "fixed",
         "history_window": 100,
         "caption_dropout_p": 0.0,
+        "window_stride": 1,
+        "sampling": "episode",
+        "atomic_sampling": None,
     },
     "training": {
         **CHECKED_TRAINING,
