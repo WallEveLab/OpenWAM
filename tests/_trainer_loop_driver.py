@@ -154,7 +154,7 @@ def _cfg(run_root: str, save_steps: int):
         {
             "model": {},
             "common": {},
-            "assets": {"video_backbone": {}},
+            "assets": {"video_backbone": {}, "text_cache_file": None},
             "dataloader": {"normalize_mode": None},
             "training": training,
             "project": {"seed": 42, "wandb": {"project": None}},

@@ -683,6 +683,14 @@ class Cosmos3EdgeVideoBackbone(VideoBackbone):
             "cosmos3 encodes text per clip geometry and cannot cache it; set training.text_cache=false"
         )
 
+    def encode_text_cache_records(self, prompts: list) -> dict:
+        """Not possible (see :meth:`build_text_cache`). Args: prompts: list[str] (unused). Returns: never; raises."""
+        self.build_text_cache(prompts)
+
+    def load_text_cache_file(self, path: str, prompts: list) -> None:
+        """Not possible (see :meth:`build_text_cache`). Args: path / prompts (unused). Returns: never; raises."""
+        self.build_text_cache(prompts)
+
     # ================================================================
     # Block loop
     # ================================================================

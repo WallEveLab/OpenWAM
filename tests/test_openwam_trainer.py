@@ -499,7 +499,7 @@ def test_trainer_reads_training_freeze_text_cache_and_mot(monkeypatch, text_cach
             },
             "model": {"architecture": {"framework": "dual_system", "variant": "joint_self_attn"}},
             "common": {"action_dim": 7, "state_dim": 7, "layout": make_layout()},
-            "assets": {"video_backbone": {"model_path": "/upstream"}},
+            "assets": {"video_backbone": {"model_path": "/upstream"}, "text_cache_file": None},
         }
     )
     trainer = trainer_mod.OpenWAMTrainer(cfg, cpu_accelerator(), None, RunMode.FRESH, None, rank=0)

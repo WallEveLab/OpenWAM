@@ -195,6 +195,8 @@ class OpenWAMTrainer:
         # order for every mode): on resume the text encoder holds real values only after load_full_state.
         if bool(t.text_cache):
             self.build_text_cache()
+        elif self.cfg.assets.text_cache_file is not None:
+            raise ValueError("assets.text_cache_file is set but training.text_cache is false: nothing would read it")
 
         # Per-phase step timing (wandb timing/*); DeepSpeed's engine.step is hooked so
         # backward and optimizer time are billed separately.
@@ -415,15 +417,22 @@ class OpenWAMTrainer:
 
     # (7b) Called by train() after prepare (and the resume load) when training.text_cache is on.
     def build_text_cache(self) -> None:
-        """Pre-encode the dataset's full prompt set; the frozen text encoder then sits on CPU.
+        """Cache the dataset's full prompt set; the frozen text encoder then sits on CPU.
+
+        ``assets.text_cache_file`` null: encode every prompt here, in-process. A path: read the file written by
+        ``scripts/build_text_cache_file.py`` (checked against the prompts and a re-encoded probe batch).
 
         Input: none (uses self.dataset.all_prompts() and the unwrapped architecture's video backbone).
         Returns: None. The backbone raises if it cannot cache (cosmos3: its yaml says training.text_cache: false).
         """
         arch = self.accelerator.unwrap_model(self.architecture)
         prompts = self.dataset.all_prompts()
-        arch.video_backbone.build_text_cache(prompts)
-        logger.info("text cache: cached %d prompts; text encoder moved to CPU", len(prompts))
+        path = self.cfg.assets.text_cache_file
+        if path is None:
+            arch.video_backbone.build_text_cache(prompts)
+        else:
+            arch.video_backbone.load_text_cache_file(str(path), prompts)
+        logger.info("text cache: %d prompts (file: %s); text encoder moved to CPU", len(prompts), path)
 
     # (8) Called by train() on the resume path — restore full state, map step -> (start_epoch, skip).
     def load_resume_state(self, resume_state_dir: str, batches_per_epoch: int, grad_accum: int) -> tuple:

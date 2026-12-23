@@ -302,6 +302,23 @@ class WanBackbone(VideoBackbone):
         positions = torch.arange(context.shape[1], device=context.device).unsqueeze(0)
         return TextCondition(context=context, context_mask=positions < seq_lens.unsqueeze(1), extra={})
 
+    def _text_cache_identity(self) -> dict:
+        """Returns: the base identity + ``text_max_length`` (the padded length entries are rebuilt to)."""
+        return {**super()._text_cache_identity(), "text_max_length": self.text_max_length}
+
+    def _pack_text_entry(self, entry) -> tuple:
+        """entry: ``(context (1, L, D), seq_lens (1,))``, zero past the prompt. Returns: (real tokens (1, n, D), seq_lens) on CPU."""
+        context, seq_lens = entry
+        # clone: a slice is a view of the whole (B, L, D) batch storage, which torch.save would write in full.
+        return context[:, : int(seq_lens.item())].cpu().clone(), seq_lens.cpu().clone()
+
+    def _unpack_text_entry(self, record) -> tuple:
+        """record: ``(real tokens (1, n, D), seq_lens (1,))``. Returns: the online entry (zero-padded to L) on the device."""
+        tokens, seq_lens = record
+        context = torch.zeros(1, self.text_max_length, tokens.shape[-1], dtype=tokens.dtype, device=self.device)
+        context[:, : tokens.shape[1]] = tokens.to(self.device)
+        return context, seq_lens.to(self.device)
+
     @torch.no_grad()
     def _t5_entries(self, prompts: list) -> list:
         """Online umT5 encode (the default ``text_lookup``).

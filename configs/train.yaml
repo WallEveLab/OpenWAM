@@ -74,6 +74,12 @@ training:
   # --- Profiling ---
   log_step_timing: true           # wandb timing/*: data/forward/backward/optim/other s per step (adds cuda syncs)
 
+assets:                  # run-level files (backbone files live in assets.video_backbone, set by the backbone yaml)
+  # Prebuilt text-cache file (scripts/build_text_cache_file.py) read when training.text_cache is true, instead of
+  # encoding the prompts at startup; for large prompt sets (atomic step texts). null = encode in-process.
+  # A path with training.text_cache false raises.
+  text_cache_file: null
+
 project:
   seed: 42
   wandb:

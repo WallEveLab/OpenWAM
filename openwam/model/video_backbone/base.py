@@ -6,6 +6,7 @@ train/deploy go through the architecture, never the backbone object directly.
 
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
@@ -14,7 +15,19 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
-from openwam.model.video_backbone.common.text_cache import PromptCache
+from openwam.model.video_backbone.common.text_cache import PackedPromptCache, PromptCache, load_text_cache_file
+
+logger = logging.getLogger(__name__)
+
+# Largest |online - file| allowed on the load-time probe (one encoder batch re-encoded). Same host / GPU type: 0
+# (all 9272 entries bitwise, docs/1207_atomic_dataset/02_text_cache_file). The slack only admits kernel-level
+# differences of another GPU (bf16 context values are O(1)); another encoder or weights differ by far more.
+TEXT_CACHE_PROBE_ATOL = 5e-2
+
+
+def _leaves(entry) -> tuple:
+    """entry: a tensor or a tuple of tensors. Returns: tuple of its tensors."""
+    return entry if isinstance(entry, tuple) else (entry,)
 
 
 @dataclass
@@ -250,6 +263,75 @@ class VideoBackbone(ABC, nn.Module):
         # Free the encoder's GPU memory; its weights stay in the module tree for checkpointing.
         self.text_encoder.to("cpu")
         torch.cuda.empty_cache()
+
+    @torch.no_grad()
+    def encode_text_cache_records(self, prompts: list) -> dict:
+        """Encode every prompt (+ "") with the online encoder and pack each entry for a text-cache file.
+
+        Same encoder batches as :meth:`build_text_cache` (``PromptCache`` order, ``_text_cache_batch_size`` per
+        forward), so a file entry equals the in-process cache entry of the same prompt.
+
+        Args:
+            prompts: list[str], every prompt the file must answer (dataset ``all_prompts()``).
+
+        Returns:
+            dict prompt -> packed record (CPU tensors, :meth:`_pack_text_entry`), in encoder-batch order.
+        """
+        cache = PromptCache(self.text_lookup, prompts, batch_size=self._text_cache_batch_size)
+        return {prompt: self._pack_text_entry(entry) for prompt, entry in cache.entries.items()}
+
+    @torch.no_grad()
+    def load_text_cache_file(self, path: str, prompts: list) -> None:
+        """Serve the text from a file written by ``scripts/build_text_cache_file.py``, then park the encoder on CPU.
+
+        Checks before swapping it into ``text_lookup``: the file was built by this backbone class at this text
+        length, it holds every prompt (+ ""), and its first encoder batch re-encoded online here matches the
+        unpacked records within ``TEXT_CACHE_PROBE_ATOL`` (catches another encoder / weights / pack bug).
+
+        Args:
+            path: str, the text-cache file (``assets.text_cache_file``).
+            prompts: list[str], every prompt training can draw (dataset ``all_prompts()``).
+
+        Returns:
+            None. Raises ValueError on a provenance mismatch, missing prompts or a probe difference.
+        """
+        records, meta = load_text_cache_file(path)
+        want = self._text_cache_identity()
+        if meta["identity"] != want:
+            raise ValueError(f"{path} was built for {meta['identity']}, this backbone is {want}")
+        missing = [p for p in dict.fromkeys(list(prompts) + [""]) if p not in records]
+        if missing:
+            raise ValueError(f"{path} lacks {len(missing)} of the dataset's prompts, e.g. {missing[:3]}; rebuild it")
+        # The file's first encoder batch, re-encoded exactly as the build did it.
+        probe = list(records)[: self._text_cache_batch_size]
+        online = self.text_lookup(probe)
+        diff = max(
+            (a.float() - b.to(a.device).float()).abs().max().item() if a.numel() else 0.0
+            for prompt, entry in zip(probe, online)
+            for a, b in zip(_leaves(entry), _leaves(self._unpack_text_entry(records[prompt])))
+        )
+        if diff > TEXT_CACHE_PROBE_ATOL:
+            raise ValueError(f"{path}: online re-encode of {len(probe)} prompts differs by {diff} > {TEXT_CACHE_PROBE_ATOL}")
+        self.text_lookup = PackedPromptCache(records, self._unpack_text_entry)
+        self.text_encoder.to("cpu")
+        torch.cuda.empty_cache()
+        logger.info("text cache file %s: %d prompts (probe max |diff| %.3g)", path, len(records), diff)
+
+    def _text_cache_identity(self) -> dict:
+        """Returns: dict of plain values naming what a text-cache file was encoded with (families add their text
+        length)."""
+        return {"backbone": type(self).__name__}
+
+    def _pack_text_entry(self, entry):
+        """entry: one online encoder entry (tensor / tuple of tensors). Returns: the same structure on CPU (as is).
+
+        Each tensor is cloned: an entry is a slice (view) of its encoder batch, and torch.save writes a view's whole
+        storage."""
+        return tuple(t.cpu().clone() for t in entry) if isinstance(entry, tuple) else entry.cpu().clone()
+
+    def _unpack_text_entry(self, record):
+        """record: a packed record (:meth:`_pack_text_entry`). Returns: the online entry it stands for, on the device."""
+        return tuple(t.to(self.device) for t in record) if isinstance(record, tuple) else record.to(self.device)
 
     # Shared preprocessing flow (implemented once here; families only encode). One latent layout
     # (cfg.common.layout): past frames (per_frame | clip) + the current frame t alone, both clean, then the future:

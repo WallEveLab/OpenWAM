@@ -297,6 +297,10 @@ class GEBaseFastVideoBackbone(VideoBackbone):
         mask = torch.cat([e[1] for e in entries], dim=0)
         return TextCondition(context=emb, context_mask=mask, extra={})
 
+    def _text_cache_identity(self) -> dict:
+        """Returns: the base identity + the T5 token length."""
+        return {**super()._text_cache_identity(), "text_max_length": self._text_max_length}
+
     def _t5_entries(self, prompts: List[str]) -> list:
         """Online T5 encode (the default ``text_lookup``).
 
