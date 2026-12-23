@@ -122,6 +122,7 @@ def _write_source(root: Path, lengths, seed: int = 0, splits: dict | None = None
                     "task_index": 0,
                     "episode_index": ei,
                     "frame_index": k,
+                    "index": start + k,
                 }
             )
         row = {
@@ -134,6 +135,9 @@ def _write_source(root: Path, lengths, seed: int = 0, splits: dict | None = None
         for cam in (EGO, CHEST):
             row[f"videos/{cam}/chunk_index"] = 0
             row[f"videos/{cam}/file_index"] = 0
+            # Episodes back to back in the mp4, like the data shard (fps 20).
+            row[f"videos/{cam}/from_timestamp"] = start / 20
+            row[f"videos/{cam}/to_timestamp"] = (start + L) / 20
         start += L
         pq.write_table(
             pa.Table.from_pandas(pd.DataFrame([row])),

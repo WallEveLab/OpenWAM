@@ -1,8 +1,6 @@
 """Tests for openwam/dataloader/utils/lerobotv3.py helpers.
 
-Pure-function tests — no parquet IO needed for apply_info_splits;
-compute_file_local_offsets uses a synthetic in-memory DataFrame matching
-the LeRobot v3 schema shape.
+Pure-function tests on in-memory DataFrames / arrays shaped like the LeRobot v3 tables (no parquet IO).
 """
 
 from __future__ import annotations
@@ -13,7 +11,8 @@ import pytest
 
 from openwam.dataloader.utils.lerobotv3 import (
     apply_info_splits,
-    compute_file_local_offsets,
+    locate_episode_rows,
+    video_frame_offsets,
 )
 
 # ---------------------------------------------------------------------------
@@ -58,29 +57,72 @@ class TestApplyInfoSplits:
 
 
 # ---------------------------------------------------------------------------
-# compute_file_local_offsets
+# video_frame_offsets / locate_episode_rows
 # ---------------------------------------------------------------------------
 
+FPS = 20
 
-class TestComputeFileLocalOffsets:
-    def test_offsets_within_shard_are_exclusive_cumsum(self, tiny_episodes_df):
-        out = compute_file_local_offsets(tiny_episodes_df, "data/chunk_index", "data/file_index")
-        # First episode in any shard must have offset 0.
-        for (chunk, file), grp in tiny_episodes_df.groupby(["data/chunk_index", "data/file_index"]):
-            sorted_grp = grp.sort_values("dataset_from_index")
-            grp_offsets = out[sorted_grp.index.to_numpy()]
-            assert grp_offsets[0] == 0
-            # Each successive offset equals previous + previous length.
-            for i in range(1, len(sorted_grp)):
-                assert grp_offsets[i] == grp_offsets[i - 1] + int(sorted_grp.iloc[i - 1]["length"])
 
-    def test_output_dtype_int64(self, tiny_episodes_df):
-        out = compute_file_local_offsets(tiny_episodes_df, "data/chunk_index", "data/file_index")
+def _video_eps(starts, lengths):
+    """Episodes table of one camera "cam": episode e at frame starts[e] of its mp4, lengths[e] frames."""
+    starts, lengths = np.asarray(starts), np.asarray(lengths)
+    return pd.DataFrame(
+        {
+            "episode_index": np.arange(len(starts)),
+            "length": lengths,
+            "videos/cam/from_timestamp": starts / FPS,
+            "videos/cam/to_timestamp": (starts + lengths) / FPS,
+        }
+    )
+
+
+class TestVideoFrameOffsets:
+    def test_reads_the_recorded_position_past_unlisted_frames(self):
+        # The mp4 starts with 300 frames of an unlisted episode and has 40 more between the two listed ones:
+        # a sum of listed lengths would give [0, 17].
+        eps = _video_eps([300, 357], [17, 25])
+        assert video_frame_offsets(eps, "cam", FPS).tolist() == [300, 357]
+
+    def test_float_seconds_round_to_the_frame(self):
+        # 931.15 s * 20 = 18623.000000000004 (float noise, still on the grid).
+        eps = _video_eps([18623], [508])
+        assert video_frame_offsets(eps, "cam", FPS).tolist() == [18623]
+
+    def test_off_grid_timestamp_raises(self):
+        eps = _video_eps([10], [5])
+        eps["videos/cam/from_timestamp"] = 10.5 / FPS
+        with pytest.raises(ValueError, match="episode 0: videos/cam/from_timestamp.*frame grid"):
+            video_frame_offsets(eps, "cam", FPS)
+
+    def test_span_must_equal_length(self):
+        eps = _video_eps([10], [5])
+        eps["length"] = 6
+        with pytest.raises(ValueError, match="episode 0: videos/cam spans 5 frames, length is 6"):
+            video_frame_offsets(eps, "cam", FPS)
+
+
+def _shard(blocks):
+    """Shard columns (index, episode_index, frame_index) from blocks of (episode, global index of frame 0, length)."""
+    index = np.concatenate([np.arange(g, g + n) for _, g, n in blocks])
+    episode = np.concatenate([np.full(n, e) for e, _, n in blocks])
+    frame = np.concatenate([np.arange(n) for _, _, n in blocks])
+    return index, episode, frame
+
+
+class TestLocateEpisodeRows:
+    def test_finds_rows_past_unlisted_rows(self):
+        # Unlisted episode 9 (6 rows) first, then listed 3 and 4.
+        cols = _shard([(9, 100, 6), (3, 200, 4), (4, 204, 5)])
+        out = locate_episode_rows(*cols, np.array([3, 4]), np.array([200, 204]), np.array([4, 5]))
+        assert out.tolist() == [6, 10]
         assert out.dtype == np.int64
 
-    def test_video_offsets_independent_from_data_offsets(self, tiny_episodes_df):
-        data_off = compute_file_local_offsets(tiny_episodes_df, "data/chunk_index", "data/file_index")
-        video_off = compute_file_local_offsets(tiny_episodes_df, "videos/cam/chunk_index", "videos/cam/file_index")
-        # In the synthetic fixture the (chunk, file) columns are identical
-        # between data and video, so offsets must match too.
-        assert (data_off == video_off).all()
+    def test_missing_frame_zero_raises(self):
+        cols = _shard([(3, 200, 4)])
+        with pytest.raises(ValueError, match="episode 4: dataset_from_index=300 not in its shard"):
+            locate_episode_rows(*cols, np.array([4]), np.array([300]), np.array([4]))
+
+    def test_short_or_mixed_rows_raise(self):
+        cols = _shard([(3, 200, 4), (4, 204, 5)])
+        with pytest.raises(ValueError, match="episode 3: its 5 shard rows are not contiguous"):
+            locate_episode_rows(*cols, np.array([3]), np.array([200]), np.array([5]))

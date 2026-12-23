@@ -17,32 +17,6 @@ _CACHE_ROOT.mkdir(exist_ok=True)
 
 
 @pytest.fixture
-def tiny_episodes_df():
-    """Tiny eps DataFrame approximating LeRobot v3 schema for offset helpers."""
-    import pandas as pd
-
-    rows = []
-    cum = 0
-    for ep in range(8):
-        length = 5 + ep
-        chunk = ep // 4
-        file = ep % 4
-        rows.append(
-            {
-                "episode_index": ep,
-                "length": length,
-                "dataset_from_index": cum,
-                "data/chunk_index": chunk,
-                "data/file_index": file,
-                "videos/cam/chunk_index": chunk,
-                "videos/cam/file_index": file,
-            }
-        )
-        cum += length
-    return pd.DataFrame(rows)
-
-
-@pytest.fixture
 def known_stats_dict():
     """Hand-picked min/max/mean/std/q01/q99 for normalize math assertions.
 

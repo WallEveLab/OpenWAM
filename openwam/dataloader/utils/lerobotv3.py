@@ -1,9 +1,9 @@
 """Shared helpers for the LeRobot v3 single-bucket reader (``LeRobotV3Reader``).
 
 The reader's setup recipe: read ``meta/info.json``, concatenate the per-shard ``meta/episodes/*.parquet``, sort by
-``episode_index``, compute file-local row + frame offsets (lexsort + groupby cumsum), then trim by an info-declared
-train/val split. These helpers are stateless module-level functions: they take what they need as arguments and
-return plain values.
+``episode_index``, trim by an info-declared train/val split, then place each episode in its mp4s (recorded
+``from_timestamp``) and data shard (recorded ``dataset_from_index``). These helpers are stateless module-level
+functions: they take what they need as arguments and return plain values.
 
 Functions
 ---------
@@ -15,9 +15,13 @@ Functions
     Concatenate every ``meta/episodes/*.parquet`` shard into a single sorted pandas DataFrame, dropping any
     ``stats/*`` columns.
 
-- compute_file_local_offsets(eps, chunk_col, file_col)
-    Return an int64 numpy array of per-episode file-local cumulative offsets, suitable as a column appended to
-    ``eps`` (e.g. ``_data_row_offset`` or ``_video_frame_offset``).
+- video_frame_offsets(eps, camera, fps)
+    Each episode's first frame inside its mp4: ``from_timestamp * fps`` (checked on the frame grid and against
+    ``length``). Never a sum of listed lengths: an mp4 may hold frames of episodes the table does not list.
+
+- locate_episode_rows(shard_index, shard_episode, shard_frame, episode_index, from_index, length)
+    Each episode's first row inside its data shard, found by ``dataset_from_index`` in the shard's ``index``
+    column; checks the episode's rows are contiguous and complete.
 
 - apply_info_splits(eps_df, split, info_splits, *, source_name=...)
     Honor ``info.json["splits"][split]`` when present; otherwise default train to the full eps_df and val to empty.
@@ -74,30 +78,90 @@ def load_episodes_parquet(dataset_dir: Path) -> pd.DataFrame:
     return eps.sort_values("episode_index").reset_index(drop=True)
 
 
-def compute_file_local_offsets(eps: pd.DataFrame, chunk_col: str, file_col: str) -> np.ndarray:
-    """Return per-episode file-local cumulative offsets.
+# A recorded timestamp must sit within this many frames of the fps frame grid.
+FRAME_GRID_TOLERANCE = 1e-3
 
-    For a contiguous-on-disk format like LeRobot v3, episode N within a
-    given (chunk, file) shard starts at offset = Σ length of episodes
-    earlier than N in the same shard. The lexsort key
-    ``(dataset_from_index, file_col, chunk_col)`` puts episodes in shard
-    order; the ``groupby([chunk_col, file_col]).cumsum() - length`` trick
-    converts inclusive cumulative length to exclusive offset; the inverse
-    permutation puts results back into eps's original row order.
+
+def video_frame_offsets(eps: pd.DataFrame, camera: str, fps: float) -> np.ndarray:
+    """First frame of every episode inside its mp4, from the recorded ``from_timestamp`` (as LeRobot v3 decodes).
+
+    An mp4 may hold frames of episodes that ``meta/episodes`` does not list (a dataset filtered from a larger one
+    without re-cutting its videos), so the position is read, never summed from the listed lengths.
+
+    Args:
+        eps: DataFrame of N episodes with ``length`` and ``videos/<camera>/{from,to}_timestamp`` (seconds in the mp4).
+        camera: str, video feature key.
+        fps: float, frames per second of the dataset (info.json).
+
+    Returns:
+        (N,) int64 frame index of each episode's frame 0 in its mp4. Raises when a timestamp is off the frame grid
+        or the recorded span is not ``length`` frames.
     """
-    order = np.lexsort(
-        (
-            eps["dataset_from_index"].to_numpy(),
-            eps[file_col].to_numpy(),
-            eps[chunk_col].to_numpy(),
+    span = {}
+    for side in ("from", "to"):
+        position = eps[f"videos/{camera}/{side}_timestamp"].to_numpy(dtype=np.float64) * fps
+        frame = np.round(position)
+        off_grid = np.flatnonzero(~np.isfinite(position) | (np.abs(position - frame) > FRAME_GRID_TOLERANCE))
+        if len(off_grid):
+            e = off_grid[0]
+            raise ValueError(
+                f"episode {int(eps['episode_index'].iloc[e])}: videos/{camera}/{side}_timestamp="
+                f"{position[e] / fps} is not on the {fps} fps frame grid"
+            )
+        span[side] = frame.astype(np.int64)
+    # The recorded span must hold exactly the episode's rows.
+    length = eps["length"].to_numpy(dtype=np.int64)
+    bad = np.flatnonzero(span["to"] - span["from"] != length)
+    if len(bad):
+        e = bad[0]
+        raise ValueError(
+            f"episode {int(eps['episode_index'].iloc[e])}: videos/{camera} spans {span['to'][e] - span['from'][e]} "
+            f"frames, length is {length[e]}"
         )
-    )
-    sorted_eps = eps.iloc[order]
-    cum_inclusive = sorted_eps.groupby([chunk_col, file_col], sort=False)["length"].cumsum()
-    cum_exclusive = (cum_inclusive - sorted_eps["length"]).to_numpy().astype(np.int64)
-    out = np.empty(len(eps), dtype=np.int64)
-    out[order] = cum_exclusive
-    return out
+    return span["from"]
+
+
+def locate_episode_rows(
+    shard_index: np.ndarray,
+    shard_episode: np.ndarray,
+    shard_frame: np.ndarray,
+    episode_index: np.ndarray,
+    from_index: np.ndarray,
+    length: np.ndarray,
+) -> np.ndarray:
+    """Row of every episode's frame 0 inside one data shard, found by its recorded global ``index``.
+
+    The shard may hold rows of episodes that are not listed; every listed episode's rows must be contiguous and
+    complete (the same check egosteer's reader makes).
+
+    Args:
+        shard_index: (R,) int64, the shard's ``index`` column (global frame index).
+        shard_episode: (R,) int64, the shard's ``episode_index`` column.
+        shard_frame: (R,) int64, the shard's ``frame_index`` column.
+        episode_index: (N,) int64, the episodes stored in this shard.
+        from_index: (N,) int64, their ``dataset_from_index`` (global index of frame 0).
+        length: (N,) int64, their row counts.
+
+    Returns:
+        (N,) int64 shard row of each episode's frame 0. Raises when an episode's frame 0 is missing or its next
+        ``length`` rows are not that episode's frames 0..length-1 with consecutive global indices.
+    """
+    order = np.argsort(shard_index, kind="stable")
+    pos = np.searchsorted(shard_index[order], from_index)
+    found = (pos < len(order)) & (shard_index[order[np.minimum(pos, len(order) - 1)]] == from_index)
+    if not found.all():
+        e = np.flatnonzero(~found)[0]
+        raise ValueError(f"episode {int(episode_index[e])}: dataset_from_index={int(from_index[e])} not in its shard")
+    start = order[pos]
+    for e in range(len(start)):
+        rows = slice(int(start[e]), int(start[e] + length[e]))
+        frames = np.arange(length[e])
+        ok = len(shard_index[rows]) == length[e]
+        ok = ok and (shard_episode[rows] == episode_index[e]).all() and (shard_frame[rows] == frames).all()
+        ok = ok and (shard_index[rows] == from_index[e] + frames).all()
+        if not ok:
+            raise ValueError(f"episode {int(episode_index[e])}: its {int(length[e])} shard rows are not contiguous")
+    return start.astype(np.int64)
 
 
 def apply_info_splits(
@@ -140,6 +204,7 @@ def apply_info_splits(
 __all__ = [
     "parse_info_json",
     "load_episodes_parquet",
-    "compute_file_local_offsets",
+    "video_frame_offsets",
+    "locate_episode_rows",
     "apply_info_splits",
 ]

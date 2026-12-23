@@ -1,9 +1,9 @@
 """Slim LeRobot v3 single-bucket reader base.
 
 The shared, dataset-neutral part of a LeRobot v3 source reader: ``meta/info.json``, the episode table with its
-file-local data / video offsets and info-declared split, the window index, the data shards preloaded into memory,
-the ``tasks.parquet`` prompts, the retrying :meth:`sample`, the train-only color jitter and the action / proprio
-finalization (scatter into the model width + per-dim mask).
+info-declared split and each episode's recorded place in its mp4s / data shard, the window index, the data shards
+preloaded into memory, the ``tasks.parquet`` prompts, the retrying :meth:`sample`, the train-only color jitter and
+the action / proprio finalization (scatter into the model width + per-dim mask).
 
 Everything a subclass decides reaches the base as an explicit ``__init__`` argument (cameras, minimum window length,
 the action scatter map and width); the base calls no subclass hook while it is being built. A subclass:
@@ -30,15 +30,18 @@ import pyarrow.parquet as pq
 from openwam.dataloader.transforms.video import VideoColorJitter
 from openwam.dataloader.utils.lerobotv3 import (
     apply_info_splits,
-    compute_file_local_offsets,
     load_episodes_parquet,
+    locate_episode_rows,
     parse_info_json,
+    video_frame_offsets,
 )
 from openwam.dataloader.utils.unify_action import map_to_unify
 
 logger = logging.getLogger(__name__)
 
 _GETITEM_MAX_RETRIES = 64
+# Data-shard columns every reader reads on top of its NEEDED_COLS: they place each episode's rows in its shard.
+_ROW_KEY_COLS = ("index", "episode_index", "frame_index")
 
 
 def _read_data_table(path: str, columns: Tuple[str, ...]):
@@ -61,11 +64,6 @@ def _read_data_table(path: str, columns: Tuple[str, ...]):
         if "Dot path" not in str(exc):
             raise
         return pq.read_table(path)
-
-
-def _video_offset_col(camera: str) -> str:
-    """camera: str video feature key. Returns: str, the episode-table column holding its file-local frame offset."""
-    return f"_video_frame_offset/{camera}"
 
 
 class LeRobotV3Reader:
@@ -150,21 +148,18 @@ class LeRobotV3Reader:
         if missing:
             raise KeyError(f"{self.DATASET_NAME}({self._dataset_id}): cameras {missing} not in info.features")
 
-        # ── episodes: file-local offsets over the full table, then the split ─
+        # ── episodes: the split, then each episode's recorded place in its mp4s ─
         eps = load_episodes_parquet(self._dataset_dir)
-        eps["_data_row_offset"] = compute_file_local_offsets(eps, "data/chunk_index", "data/file_index")
-        for cam in self._cameras:
-            eps[_video_offset_col(cam)] = compute_file_local_offsets(
-                eps, f"videos/{cam}/chunk_index", f"videos/{cam}/file_index"
-            )
-        # Rows are dropped only after the offsets exist, so the kept episodes stay aligned with their shards.
         self._eps_df = apply_info_splits(
             eps, split, self._info.get("splits", {}) or {}, source_name=f"{self.DATASET_NAME}({self._dataset_id})"
         )
-        self._ep_data_row_offset = self._eps_df["_data_row_offset"].to_numpy().astype(np.int64)
-        self._ep_video_frame_offsets = {
-            cam: self._eps_df[_video_offset_col(cam)].to_numpy().astype(np.int64) for cam in self._cameras
-        }
+        # Frame 0 of each episode in each camera's mp4 = from_timestamp * fps (an mp4 may hold unlisted episodes).
+        try:
+            self._ep_video_frame_offsets = {
+                cam: video_frame_offsets(self._eps_df, cam, self._fps) for cam in self._cameras
+            }
+        except ValueError as e:
+            raise ValueError(f"{self.DATASET_NAME}({self._dataset_id}): {e}") from e
 
         # ── window index: episode e holds n_starts[e] windows, idx -> episode by searchsorted ─
         length = self._eps_df["length"].to_numpy(dtype=np.int64)
@@ -177,6 +172,7 @@ class LeRobotV3Reader:
 
         # Data shards are read once here (the parent, before DataLoader workers fork); samples never re-read.
         self._data_tables = self._read_all_data_tables()
+        self._ep_data_row_offset = self._locate_data_rows()
         self._task_idx_to_text = self._load_prompts()
 
         logger.info(
@@ -192,7 +188,7 @@ class LeRobotV3Reader:
     # ----- data + prompts ---------------------------------------------------
 
     def _read_all_data_tables(self) -> Dict[Tuple[int, int], Any]:
-        """Read every data shard the kept episodes reference (``NEEDED_COLS`` only) into memory.
+        """Read every data shard the kept episodes reference (``NEEDED_COLS`` + the row keys) into memory.
 
         The tables belong to this reader (and its :meth:`eval_view` copies): a second reader built in the same
         process over the same shards (e.g. a val split) preloads them again.
@@ -206,7 +202,7 @@ class LeRobotV3Reader:
         tables = {}
         for chunk_idx, file_idx in keys:
             path = self._dataset_dir / self._data_path_template.format(chunk_index=chunk_idx, file_index=file_idx)
-            tables[(chunk_idx, file_idx)] = _read_data_table(str(path), tuple(self.NEEDED_COLS))
+            tables[(chunk_idx, file_idx)] = _read_data_table(str(path), (*self.NEEDED_COLS, *_ROW_KEY_COLS))
         logger.info(
             "%s(%s): preloaded %d data shards (%.2f GB)",
             self.DATASET_NAME,
@@ -215,6 +211,29 @@ class LeRobotV3Reader:
             sum(t.nbytes for t in tables.values()) / 1e9,
         )
         return tables
+
+    def _locate_data_rows(self) -> np.ndarray:
+        """Row of each kept episode's frame 0 in its preloaded shard, by its recorded ``dataset_from_index``.
+
+        Returns:
+            (E,) int64 shard row per episode in reader order (``locate_episode_rows`` checks every episode's rows).
+        """
+        out = np.empty(len(self._eps_df), dtype=np.int64)
+        groups = self._eps_df.groupby(["data/chunk_index", "data/file_index"]).indices
+        for (chunk_idx, file_idx), members in groups.items():
+            table = self._data_tables[(int(chunk_idx), int(file_idx))]
+            eps = self._eps_df.iloc[members]
+            try:
+                out[members] = locate_episode_rows(
+                    *(table.column(c).to_numpy().astype(np.int64) for c in _ROW_KEY_COLS),
+                    eps["episode_index"].to_numpy(dtype=np.int64),
+                    eps["dataset_from_index"].to_numpy(dtype=np.int64),
+                    eps["length"].to_numpy(dtype=np.int64),
+                )
+            except ValueError as e:
+                source = f"{self.DATASET_NAME}({self._dataset_id}) data shard {chunk_idx}/{file_idx}"
+                raise ValueError(f"{source}: {e}") from e
+        return out
 
     def _load_prompts(self) -> Dict[int, str]:
         """Returns: dict task_index -> prompt text, from ``meta/tasks.parquet`` (index = text; a missing file raises)."""
