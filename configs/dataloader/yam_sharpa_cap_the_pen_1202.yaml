@@ -1,0 +1,49 @@
+# The "Cap the pen." data of the 1202 data-recipe experiments (egosteer yjw_docs/2026-12-02-data_recipe/data_recipe.txt),
+# sampled from atomic episodes: yam_sharpa with the five sources below, atomic sampling and its own stats file.
+# The five experiments differ only in the source weights: cap_the_pen_1202_exp{1..5}.yaml.
+# Data rules = egosteer's 1202 recipe (yam_sharpa_atomic + 1117_simteleop_atomic/_common + 1201_cap_the_pen_mix5/hist_1s).
+# docs/1207_atomic_dataset/04_data_recipe_configs/README.md
+defaults:
+  - yam_sharpa
+  - _self_
+
+# The base yaml's two sources are off (Modal launches also delete them: ~dataloader.sources.<name>).
+# Every recipe source stays enabled, also at weight 0 (= never sampled; still opened, in the stats and the prompt
+# set, like egosteer), so all five experiments share one stats file and one text-cache file.
+sources:
+  simteleop:
+    enabled: false
+  gpt_rollout:
+    enabled: false
+  failure_plus_recovery:   # 201 episodes / 151263 frames: failure rollout (200 unlabeled frames, history only) + its VLM recovery
+    dataset_dir: /root/projects/2610_policy_model/datasets_1202/8_cap_the_pen_failure_plus_recovery_labelled/dataset
+    weight: 0.2
+    enabled: true
+  cap_the_pen_1111:        # 78 episodes / 37655 frames: sim-teleop
+    dataset_dir: /root/projects/2610_policy_model/datasets_1202/cap_the_pen_1111_labels1201/dataset
+    weight: 0.2
+    enabled: true
+  onehand_1129:            # 2999 episodes / 422464 frames: one-hand episodes
+    dataset_dir: /root/projects/2610_policy_model/datasets_1202/cap_the_pen_onehand_1129/dataset
+    weight: 0.2
+    enabled: true
+  grasp_pen_cap_1125:      # 16 episodes / 29206 frames: long sim-teleop episodes (45-131 s)
+    dataset_dir: /root/projects/2610_policy_model/datasets_1202/grasp_pen_cap_1125_labels1201/dataset
+    weight: 0.2
+    enabled: true
+  planner_1104:            # 514 episodes / 106642 frames: planner episodes
+    dataset_dir: /root/projects/2610_policy_model/datasets_1202/planner_1104_cap_the_pen_labels1201/dataset
+    weight: 0.2
+    enabled: true
+
+# Pooled stats over exactly these five sources (a file built for other sources raises).
+normalization_stats_path: /root/projects/2610_policy_model/norm_stats/yam_sharpa_cap_the_pen_1202_${.action_mode}.npy
+
+sampling: atomic
+atomic_sampling:
+  min_remaining_frames: 1      # every frame of a success step anchors, its last one too
+  transition_frames: 10        # 0.5 s into the next success step
+  min_step_actions: 32         # a step-text window always has the full chunk (held at the step's end pose)
+  text_mode_probabilities: {goal_and_step: 0.4, step: 0.4, goal: 0.2}
+  level_probabilities: [0.5, 0.5, 0.0, 0.0]   # level1 / level2 only
+  require_all_episodes_labeled: true          # every episode of these sources is labeled

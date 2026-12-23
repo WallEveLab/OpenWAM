@@ -8,6 +8,7 @@
 #   GPU_TYPE=H200 bash run_modal.sh           # 8xH200 (or B200) instead of 8xH100
 #   ACTION_MODE=unify_abs bash run_modal.sh   # action-repr ablation arm (dim set automatically)
 #   BACKBONE=cosmos3_nano bash run_modal.sh   # video-backbone ablation arm: wan22_ti2v_5b | cosmos3_edge | cosmos3_nano
+#   DATALOADER=cap_the_pen_1202_exp1 bash run_modal.sh   # another configs/dataloader yaml (default yam_sharpa)
 #   bash scripts/modal/sparse_history/run_<backbone>.sh   # 07 sparse-history arms (5 backbones)
 #   SIMEVAL=0 bash run_modal.sh   # no sim-policy-eval watch (default: every new run gets one, scripts/modal/simeval_watch.py)
 set -euo pipefail
@@ -19,6 +20,7 @@ WANDB_PROJECT="${WANDB_PROJECT:-1008_wam_training}"
 WANDB_GROUP="${WANDB_GROUP:-1013_action_repr_ablation}"
 ACTION_MODE="${ACTION_MODE:-fingertips_rel}"   # fingertips_abs | fingertips_rel (dim 48); unify_abs | unify_rel (dim 80)
 BACKBONE="${BACKBONE:-wan22_ti2v_5b}"           # wan22_ti2v_5b | cosmos3_edge | cosmos3_nano | longlive2_robot_s | ge_base_fast | flux3_action_base
+DATALOADER="${DATALOADER:-yam_sharpa}"         # configs/dataloader/<name>.yaml (e.g. cap_the_pen_1202_exp1)
 # Non-default backbones get a name prefix so arms of one group stay distinguishable.
 if [[ "${BACKBONE}" == "wan22_ti2v_5b" ]]; then NAME_PREFIX=""; else NAME_PREFIX="${BACKBONE}_"; fi
 WANDB_RUN_NAME="${WANDB_RUN_NAME:-${NAME_PREFIX}${ACTION_MODE}_b64}"   # env vars override all of these
@@ -89,7 +91,7 @@ fi
 
 # save_full_states_for_resume: Modal calls cap at 24h, so keep resumable state
 # (relaunch with training.resume_ckpt_path=outputs/<group>/<index>_<run_name>).
-OVERRIDES="dataloader=yam_sharpa \
+OVERRIDES="dataloader=${DATALOADER} \
   dataloader.action_mode=${ACTION_MODE} \
   model=dual_system model/video_backbone=${BACKBONE} \
   assets.video_backbone.model_path=/assets/video_backbone_ckpt/${BACKBONE_DIR} \

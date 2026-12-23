@@ -1,0 +1,18 @@
+# 1202 data recipe exp5: all-weighted (egosteer yjw_docs/2026-12-02-data_recipe/data_recipe.txt).
+# Only the probability of drawing a sample from each source differs from yam_sharpa_cap_the_pen_1202.
+# weight: float >= 0, normalized over the enabled sources; 0 = never sampled (still opened).
+defaults:
+  - yam_sharpa_cap_the_pen_1202
+  - _self_
+
+sources:
+  failure_plus_recovery:
+    weight: 0.3
+  cap_the_pen_1111:
+    weight: 0.2
+  onehand_1129:
+    weight: 0.25
+  grasp_pen_cap_1125:
+    weight: 0.2
+  planner_1104:
+    weight: 0.05
